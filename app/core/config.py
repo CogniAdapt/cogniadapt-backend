@@ -46,6 +46,13 @@ class Settings(BaseSettings):
     azure_speech_key: Optional[str] = None
     azure_speech_region: Optional[str] = None
 
+    # Groq API Settings (Guerrilla Stack)
+    groq_api_key: Optional[str] = None
+
+    # MongoDB Settings (Guerrilla Stack)
+    mongo_uri: Optional[str] = None
+    mongo_database: str = "cogniadapt"
+
     # Azure Blob Storage Settings (Optional)
     azure_storage_connection_string: Optional[str] = None
     azure_storage_container: str = "audio-files"

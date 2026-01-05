@@ -99,23 +99,48 @@ class AIGeneratorService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self.client = None
+        self.provider = "mock"  # Track which provider is active: groq, azure_openai, or mock
         self._initialize_client()
 
     def _initialize_client(self) -> None:
         """
-        Initialize the Azure OpenAI async client.
+        Initialize the Azure OpenAI or Groq async client.
 
-        TODO: Uncomment when ready to connect to Azure OpenAI
+        Prioritizes Groq if GROQ_API_KEY is set, otherwise falls back to Azure OpenAI.
         """
-        # TODO: Uncomment for production Azure OpenAI integration
-        # from openai import AsyncAzureOpenAI
-        #
-        # self.client = AsyncAzureOpenAI(
-        #     api_key=self.settings.azure_openai_api_key,
-        #     api_version=self.settings.azure_openai_api_version,
-        #     azure_endpoint=self.settings.azure_openai_endpoint,
-        # )
-        logger.info("AI Generator Service initialized (mock mode)")
+        # Try Groq first (Guerrilla Stack)
+        if self.settings.groq_api_key:
+            try:
+                from groq import AsyncGroq
+                self.client = AsyncGroq(api_key=self.settings.groq_api_key)
+                self.provider = "groq"
+                logger.info("AI Generator Service initialized with Groq")
+                return
+            except ImportError:
+                logger.warning("Groq library not installed. Install with: pip install groq")
+            except Exception as e:
+                logger.warning(f"Failed to initialize Groq client: {e}")
+
+        # Fall back to Azure OpenAI if configured
+        if self.settings.azure_openai_api_key:
+            try:
+                from openai import AsyncAzureOpenAI
+                self.client = AsyncAzureOpenAI(
+                    api_key=self.settings.azure_openai_api_key,
+                    api_version=self.settings.azure_openai_api_version,
+                    azure_endpoint=self.settings.azure_openai_endpoint,
+                )
+                self.provider = "azure_openai"
+                logger.info("AI Generator Service initialized with Azure OpenAI")
+                return
+            except ImportError:
+                logger.warning("OpenAI library not installed. Install with: pip install openai")
+            except Exception as e:
+                logger.warning(f"Failed to initialize Azure OpenAI client: {e}")
+
+        # Neither configured - use mock mode
+        self.provider = "mock"
+        logger.info("AI Generator Service initialized (mock mode - no API keys configured)")
 
     async def generate_dependency_graph(
         self,
@@ -136,28 +161,57 @@ class AIGeneratorService:
         """
         logger.info(f"Generating dependency graph for topic: {topic}")
 
-        # TODO: Replace mock with actual Azure OpenAI call
-        # Uncomment below for production:
-        #
-        # user_prompt = f"Topic: {topic}\nLearning Path: {learning_path_mode}"
-        # if additional_context:
-        #     user_prompt += f"\n\nAdditional Context:\n{additional_context[:4000]}"
-        #
-        # response = await self.client.chat.completions.create(
-        #     model=self.settings.azure_openai_deployment_name,
-        #     messages=[
-        #         {"role": "system", "content": GRAPH_GENERATION_PROMPT},
-        #         {"role": "user", "content": user_prompt}
-        #     ],
-        #     temperature=0.7,
-        #     max_tokens=2000,
-        #     response_format={"type": "json_object"}
-        # )
-        #
-        # result = json.loads(response.choices[0].message.content)
-        # return self._parse_graph_response(result)
+        # Use Groq API if available
+        if self.provider == "groq" and self.client:
+            try:
+                user_prompt = f"Topic: {topic}\nLearning Path: {learning_path_mode}"
+                if additional_context:
+                    user_prompt += f"\n\nAdditional Context:\n{additional_context[:4000]}"
 
-        # MOCK RESPONSE for development/demo
+                response = await self.client.chat.completions.create(
+                    model="llama3-70b-8192",
+                    messages=[
+                        {"role": "system", "content": GRAPH_GENERATION_PROMPT},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    temperature=0.7,
+                    max_tokens=2000,
+                    response_format={"type": "json_object"}
+                )
+
+                result = json.loads(response.choices[0].message.content)
+                return self._parse_graph_response(result)
+
+            except Exception as e:
+                logger.error(f"Groq API call failed: {e}, falling back to mock")
+                return self._generate_mock_graph(topic, learning_path_mode)
+
+        # Use Azure OpenAI if available
+        if self.provider == "azure_openai" and self.client:
+            try:
+                user_prompt = f"Topic: {topic}\nLearning Path: {learning_path_mode}"
+                if additional_context:
+                    user_prompt += f"\n\nAdditional Context:\n{additional_context[:4000]}"
+
+                response = await self.client.chat.completions.create(
+                    model=self.settings.azure_openai_deployment_name,
+                    messages=[
+                        {"role": "system", "content": GRAPH_GENERATION_PROMPT},
+                        {"role": "user", "content": user_prompt}
+                    ],
+                    temperature=0.7,
+                    max_tokens=2000,
+                    response_format={"type": "json_object"}
+                )
+
+                result = json.loads(response.choices[0].message.content)
+                return self._parse_graph_response(result)
+
+            except Exception as e:
+                logger.error(f"Azure OpenAI API call failed: {e}, falling back to mock")
+                return self._generate_mock_graph(topic, learning_path_mode)
+
+        # MOCK RESPONSE for development/demo (no API keys configured)
         return self._generate_mock_graph(topic, learning_path_mode)
 
     def _generate_mock_graph(
@@ -325,6 +379,35 @@ class AIGeneratorService:
             nodes = [n for n in nodes if n.tier <= 3]
             node_ids = {n.id for n in nodes}
             edges = [e for e in edges if e.source in node_ids and e.target in node_ids]
+
+        return GraphData(nodes=nodes, edges=edges)
+
+    def _parse_graph_response(self, api_result: dict) -> GraphData:
+        """
+        Parse API response JSON into GraphData model.
+
+        Args:
+            api_result: Raw JSON from Groq/Azure OpenAI
+
+        Returns:
+            GraphData with nodes and edges
+        """
+        nodes = []
+        for node_data in api_result.get("nodes", []):
+            nodes.append(Node(
+                id=node_data["id"],
+                label=node_data["label"],
+                description=node_data.get("description", ""),
+                tier=node_data.get("tier", 1),
+                status=NodeStatus.UNLOCKED if node_data.get("tier", 1) == 1 else NodeStatus.LOCKED
+            ))
+
+        edges = []
+        for edge_data in api_result.get("edges", []):
+            edges.append(Edge(
+                source=edge_data["source"],
+                target=edge_data["target"]
+            ))
 
         return GraphData(nodes=nodes, edges=edges)
 

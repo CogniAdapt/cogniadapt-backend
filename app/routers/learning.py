@@ -17,6 +17,7 @@ from app.models.course import (
 )
 from app.models.progress import HistoryEntry, NodeState, Progress, ProgressResponse
 from app.services.cosmos import CosmosService, get_cosmos_service
+from app.services.database import MongoDBService, get_mongodb_service
 from app.services.ai_generator import AIGeneratorService, get_ai_generator_service
 
 logger = logging.getLogger(__name__)
@@ -51,6 +52,7 @@ async def get_node_content(
     ),
     user_id: Optional[str] = Query(default=None),
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
     ai_service: AIGeneratorService = Depends(get_ai_generator_service),
 ) -> NodeContentResponse:
     """
@@ -151,6 +153,7 @@ async def attempt_quiz(
     attempt: QuizAttempt,
     user_id: str = Query(..., description="User attempting the quiz"),
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
     ai_service: AIGeneratorService = Depends(get_ai_generator_service),
 ) -> QuizResult:
     """
@@ -233,8 +236,18 @@ async def attempt_quiz(
             if unlocked_nodes:
                 progress.current_node = unlocked_nodes[0]
 
-            # Save progress
-            await cosmos.update_progress(progress)
+            # Save progress to MongoDB first, fallback to Cosmos
+            if mongodb.client is not None:
+                progress_dict = progress.model_dump()
+                progress_dict["created_at"] = progress.created_at.isoformat()
+                progress_dict["updated_at"] = progress.updated_at.isoformat()
+                try:
+                    await mongodb.update_progress(progress.id, progress_dict)
+                except Exception as e:
+                    logger.warning(f"MongoDB update failed: {e}, using Cosmos")
+                    await cosmos.update_progress(progress)
+            else:
+                await cosmos.update_progress(progress)
 
             return QuizResult(
                 passed=True,
@@ -271,7 +284,18 @@ async def attempt_quiz(
                 )
             )
 
-            await cosmos.update_progress(progress)
+            # Save progress to MongoDB first, fallback to Cosmos
+            if mongodb.client is not None:
+                progress_dict = progress.model_dump()
+                progress_dict["created_at"] = progress.created_at.isoformat()
+                progress_dict["updated_at"] = progress.updated_at.isoformat()
+                try:
+                    await mongodb.update_progress(progress.id, progress_dict)
+                except Exception as e:
+                    logger.warning(f"MongoDB update failed: {e}, using Cosmos")
+                    await cosmos.update_progress(progress)
+            else:
+                await cosmos.update_progress(progress)
 
             return QuizResult(
                 passed=False,
@@ -302,12 +326,27 @@ async def get_progress(
     course_id: str,
     user_id: str = Query(..., description="User ID"),
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
 ) -> ProgressResponse:
     """
     Get a user's progress in a specific course.
+    Tries MongoDB first, falls back to Cosmos.
     """
     try:
-        progress = await cosmos.get_progress(user_id, course_id)
+        progress = None
+        
+        # Try MongoDB first
+        if mongodb.client is not None:
+            try:
+                progress_dict = await mongodb.get_progress(user_id, course_id)
+                if progress_dict:
+                    progress = Progress(**progress_dict)
+            except Exception as e:
+                logger.warning(f"MongoDB progress lookup failed: {e}, trying Cosmos")
+        
+        # Fall back to Cosmos
+        if progress is None:
+            progress = await cosmos.get_progress(user_id, course_id)
 
         if not progress:
             raise HTTPException(
@@ -316,7 +355,7 @@ async def get_progress(
             )
 
         # Get the course to find next available nodes
-        course = await _find_course_by_id(cosmos, course_id)
+        course = await _find_course_by_id(cosmos, course_id, mongodb)
         next_available = []
 
         if course:
@@ -424,9 +463,24 @@ async def _generate_remedial_content(
         )
 
 
-async def _find_course_by_id(cosmos: CosmosService, course_id: str):
-    """Find a course by ID using cross-partition query."""
+async def _find_course_by_id(cosmos: CosmosService, course_id: str, mongodb: MongoDBService = None):
+    """Find a course by ID using MongoDB first, fallback to Cosmos."""
+    from app.models.course import Course
+    
+    # Try MongoDB first
+    if mongodb and mongodb.client is not None:
+        try:
+            course_dict = await mongodb.get_course(course_id)
+            if course_dict:
+                return Course(**course_dict)
+        except Exception as e:
+            logger.warning(f"MongoDB course lookup failed: {e}")
+    
+    # Fall back to Cosmos
     try:
+        if cosmos.courses_container is None:
+            return None
+            
         query = "SELECT * FROM c WHERE c.id = @course_id"
         parameters = [{"name": "@course_id", "value": course_id}]
 
@@ -435,8 +489,6 @@ async def _find_course_by_id(cosmos: CosmosService, course_id: str):
             parameters=parameters,
             enable_cross_partition_query=True,
         )
-
-        from app.models.course import Course
 
         async for item in items:
             return Course(**item)
