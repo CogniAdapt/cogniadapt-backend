@@ -158,6 +158,7 @@ class NodeContentResponse(BaseModel):
     core_definition: str
     summary: str
     audio_url: Optional[str] = None
+    remedial_content: Optional[str] = None
 
 
 class QuizAttempt(BaseModel):

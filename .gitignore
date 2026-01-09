@@ -48,6 +48,9 @@ env.bak/
 .coverage
 htmlcov/
 
+# Frontend (separate repository)
+cogniadapt-frontend/
+
 # Secrets & Private Keys (If you add any)
 *.pem
 *.key

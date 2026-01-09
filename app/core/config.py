@@ -26,9 +26,17 @@ class Settings(BaseSettings):
     app_version: str = "1.0.0"
     debug: bool = False
 
+    # MongoDB Settings
+    mongo_uri: str = "mongodb://localhost:27017"
+    mongo_database: str = "cogniadapt"
+
+    # Groq Settings
+    groq_api_key: Optional[str] = None
+    groq_model: str = "llama3-70b-8192"
+
     # Azure Cosmos DB Settings
-    azure_cosmos_endpoint: str
-    azure_cosmos_key: str
+    azure_cosmos_endpoint: Optional[str] = None
+    azure_cosmos_key: Optional[str] = None
     azure_cosmos_database: str = "cogniadapt"
 
     # Container names
@@ -36,22 +44,15 @@ class Settings(BaseSettings):
     cosmos_users_container: str = "users"
     cosmos_progress_container: str = "progress"
 
-    # Azure OpenAI Settings
-    azure_openai_api_key: str
-    azure_openai_endpoint: str
+    # Azure OpenAI Settings (Deprecated/Optional)
+    azure_openai_api_key: Optional[str] = None
+    azure_openai_endpoint: Optional[str] = None
     azure_openai_api_version: str = "2024-02-15-preview"
     azure_openai_deployment_name: str = "gpt-4o"
 
     # Azure Speech Settings (Optional)
     azure_speech_key: Optional[str] = None
     azure_speech_region: Optional[str] = None
-
-    # Groq API Settings (Guerrilla Stack)
-    groq_api_key: Optional[str] = None
-
-    # MongoDB Settings (Guerrilla Stack)
-    mongo_uri: Optional[str] = None
-    mongo_database: str = "cogniadapt"
 
     # Azure Blob Storage Settings (Optional)
     azure_storage_connection_string: Optional[str] = None

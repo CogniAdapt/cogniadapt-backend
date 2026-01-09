@@ -1,14 +1,21 @@
 """
-MongoDB Database Service for CogniAdapt (Guerrilla Stack)
+MongoDB Database Service for CogniAdapt
 Handles all database operations using MongoDB Atlas via motor (async driver).
+Replaces CosmosService.
+Includes an in-memory fallback for development/testing when MongoDB is not available.
 """
 
 import logging
-from typing import Optional
+from datetime import datetime
+from typing import Optional, List, Dict, Any
 
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from pymongo.errors import ConnectionFailure, ServerSelectionTimeoutError
 
 from app.core.config import Settings, get_settings
+from app.models.course import Course
+from app.models.progress import Progress
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -16,6 +23,7 @@ logger = logging.getLogger(__name__)
 class MongoDBService:
     """
     Singleton service for MongoDB operations using motor async driver.
+    Implemented to be API-compatible with the previous CosmosService.
     """
 
     _instance: Optional["MongoDBService"] = None
@@ -33,28 +41,45 @@ class MongoDBService:
         self.settings = settings
         self.client: Optional[AsyncIOMotorClient] = None
         self.database: Optional[AsyncIOMotorDatabase] = None
+        
+        # Fallback mechanism
+        self.is_offline = False
+        self._mock_data: Dict[str, Dict[str, Any]] = {
+            "users": {},
+            "courses": {},
+            "progress": {}
+        }
+        
         self._initialized = True
 
     async def initialize(self) -> None:
         """
         Initialize the MongoDB client and database.
-        Should be called once during application startup.
+        If connection fails, switches to in-memory mock mode.
         """
         if not self.settings.mongo_uri:
-            logger.warning("MONGO_URI not set - MongoDB service will not be available")
+            logger.warning("MONGO_URI not set - Switching to in-memory mock mode")
+            self.is_offline = True
             return
 
         try:
-            self.client = AsyncIOMotorClient(self.settings.mongo_uri)
+            # Set a low server selection timeout for faster failover
+            self.client = AsyncIOMotorClient(
+                self.settings.mongo_uri, 
+                serverSelectionTimeoutMS=2000
+            )
             self.database = self.client[self.settings.mongo_database]
-
+            
             # Test connection
             await self.client.admin.command("ping")
             logger.info(f"MongoDB connected successfully to database: {self.settings.mongo_database}")
+            self.is_offline = False
 
-        except Exception as e:
-            logger.error(f"Failed to initialize MongoDB: {e}")
-            raise
+        except (ConnectionFailure, ServerSelectionTimeoutError, Exception) as e:
+            logger.warning(f"Failed to connect to MongoDB ({str(e)}). Switching to in-memory mock mode.")
+            self.is_offline = True
+            self.client = None
+            self.database = None
 
     async def close(self) -> None:
         """Close the MongoDB client connection."""
@@ -63,96 +88,79 @@ class MongoDBService:
             logger.info("MongoDB connection closed")
 
     def get_collection(self, collection_name: str):
-        """
-        Get a MongoDB collection.
-
-        Args:
-            collection_name: Name of the collection (e.g., "courses", "progress", "users")
-
-        Returns:
-            AsyncIOMotorCollection
-        """
+        if self.is_offline:
+            raise RuntimeError("Cannot get collection in offline mode")
+        
         if self.database is None:
             raise RuntimeError("MongoDB not initialized - call initialize() first")
         return self.database[collection_name]
 
     # ==================== COURSE OPERATIONS ====================
 
-    async def create_course(self, course_dict: dict) -> dict:
-        """
-        Create a new course document.
+    async def create_course(self, course: Course) -> Course:
+        course_dict = course.model_dump()
+        
+        if self.is_offline:
+            self._mock_data["courses"][course.id] = course_dict
+            logger.info(f"[MOCK] Created course: {course.id}")
+            return course
 
-        Args:
-            course_dict: Course data as dictionary
-
-        Returns:
-            The created course with MongoDB _id
-        """
         try:
             collection = self.get_collection("courses")
-            result = await collection.insert_one(course_dict)
-            course_dict["_id"] = str(result.inserted_id)
-            logger.info(f"Created course: {course_dict.get('id')}")
-            return course_dict
+            await collection.insert_one(course_dict)
+            logger.info(f"Created course: {course.id}")
+            return course
 
         except Exception as e:
             logger.error(f"Failed to create course: {e}")
             raise
 
-    async def get_course(self, course_id: str) -> Optional[dict]:
-        """
-        Retrieve a course by ID.
+    async def get_course(self, course_id: str) -> Optional[Course]:
+        if self.is_offline:
+            data = self._mock_data["courses"].get(course_id)
+            return Course(**data) if data else None
 
-        Args:
-            course_id: The unique course identifier
-
-        Returns:
-            The course document if found, None otherwise
-        """
         try:
             collection = self.get_collection("courses")
-            course = await collection.find_one({"id": course_id})
-            if course:
-                course["_id"] = str(course["_id"])
-            return course
+            doc = await collection.find_one({"id": course_id})
+            if doc:
+                return Course(**doc)
+            return None
 
         except Exception as e:
             logger.error(f"Failed to get course {course_id}: {e}")
             raise
 
-    async def list_courses_by_user(self, user_id: str) -> list[dict]:
-        """
-        List all courses created by a specific user.
+    async def list_courses_by_user(self, user_id: str) -> List[Course]:
+        if self.is_offline:
+            courses = [
+                Course(**data) 
+                for data in self._mock_data["courses"].values() 
+                if data.get("user_id") == user_id
+            ]
+            return courses
 
-        Args:
-            user_id: The user's identifier
-
-        Returns:
-            List of course documents
-        """
         try:
             collection = self.get_collection("courses")
             cursor = collection.find({"user_id": user_id})
             courses = []
             async for doc in cursor:
-                doc["_id"] = str(doc["_id"])
-                courses.append(doc)
+                courses.append(Course(**doc))
             return courses
 
         except Exception as e:
             logger.error(f"Failed to list courses for user {user_id}: {e}")
             raise
 
-    async def delete_course(self, course_id: str) -> bool:
-        """
-        Delete a course document.
+    async def delete_course(self, course_id: str, partition_key: str = None) -> bool:
+        # Note: partition_key arg kept for API compatibility with CosmosService
+        if self.is_offline:
+            if course_id in self._mock_data["courses"]:
+                del self._mock_data["courses"][course_id]
+                logger.info(f"[MOCK] Deleted course: {course_id}")
+                return True
+            return False
 
-        Args:
-            course_id: The course identifier
-
-        Returns:
-            True if deleted successfully
-        """
         try:
             collection = self.get_collection("courses")
             result = await collection.delete_one({"id": course_id})
@@ -169,68 +177,112 @@ class MongoDBService:
 
     # ==================== PROGRESS OPERATIONS ====================
 
-    async def create_progress(self, progress_dict: dict) -> dict:
-        """
-        Create a new progress document.
+    async def create_progress(self, progress: Progress) -> Progress:
+        progress_dict = progress.model_dump()
+        
+        if self.is_offline:
+            self._mock_data["progress"][progress.id] = progress_dict
+            logger.info(f"[MOCK] Created progress: {progress.id}")
+            return progress
 
-        Args:
-            progress_dict: Progress data as dictionary
-
-        Returns:
-            The created progress document
-        """
         try:
             collection = self.get_collection("progress")
-            result = await collection.insert_one(progress_dict)
-            progress_dict["_id"] = str(result.inserted_id)
-            logger.info(f"Created progress: {progress_dict.get('id')}")
-            return progress_dict
+            await collection.insert_one(progress_dict)
+            logger.info(f"Created progress: {progress.id}")
+            return progress
 
         except Exception as e:
             logger.error(f"Failed to create progress: {e}")
             raise
 
-    async def get_progress(self, user_id: str, course_id: str) -> Optional[dict]:
-        """
-        Retrieve progress for a specific user and course.
+    async def get_progress(self, user_id: str, course_id: str) -> Optional[Progress]:
+        if self.is_offline:
+            # Need to search for matching user_id and course_id
+            for data in self._mock_data["progress"].values():
+                if data.get("user_id") == user_id and data.get("course_id") == course_id:
+                    return Progress(**data)
+            return None
 
-        Args:
-            user_id: The user identifier
-            course_id: The course identifier
-
-        Returns:
-            The progress document if found
-        """
         try:
             collection = self.get_collection("progress")
-            progress = await collection.find_one({"user_id": user_id, "course_id": course_id})
-            if progress:
-                progress["_id"] = str(progress["_id"])
-            return progress
+            doc = await collection.find_one({"user_id": user_id, "course_id": course_id})
+            if doc:
+                return Progress(**doc)
+            return None
 
         except Exception as e:
             logger.error(f"Failed to get progress for user {user_id}, course {course_id}: {e}")
             raise
 
-    async def update_progress(self, progress_id: str, progress_dict: dict) -> dict:
-        """
-        Update an existing progress document.
+    async def update_progress(self, progress: Progress) -> Progress:
+        progress.updated_at = datetime.utcnow()
+        progress_dict = progress.model_dump()
+        
+        if self.is_offline:
+            self._mock_data["progress"][progress.id] = progress_dict
+            logger.info(f"[MOCK] Updated progress: {progress.id}")
+            return progress
 
-        Args:
-            progress_id: Progress document ID
-            progress_dict: Updated progress data
-
-        Returns:
-            The updated progress document
-        """
         try:
             collection = self.get_collection("progress")
-            await collection.replace_one({"id": progress_id}, progress_dict)
-            logger.info(f"Updated progress: {progress_id}")
-            return progress_dict
+            await collection.replace_one({"id": progress.id}, progress_dict)
+            logger.info(f"Updated progress: {progress.id}")
+            return progress
 
         except Exception as e:
-            logger.error(f"Failed to update progress {progress_id}: {e}")
+            logger.error(f"Failed to update progress {progress.id}: {e}")
+            raise
+
+    # ==================== USER OPERATIONS ====================
+
+    async def create_user(self, user: User) -> User:
+        user_dict = user.model_dump()
+        
+        if self.is_offline:
+            # Use email as key or ID? ID is key for access
+            self._mock_data["users"][user.id] = user_dict
+            logger.info(f"[MOCK] Created user: {user.id}")
+            return user
+
+        try:
+            collection = self.get_collection("users")
+            await collection.insert_one(user_dict)
+            logger.info(f"Created user: {user.id}")
+            return user
+        except Exception as e:
+            logger.error(f"Failed to create user {user.id}: {e}")
+            raise
+
+    async def get_user(self, user_id: str) -> Optional[User]:
+        if self.is_offline:
+            data = self._mock_data["users"].get(user_id)
+            return User(**data) if data else None
+
+        try:
+            collection = self.get_collection("users")
+            doc = await collection.find_one({"id": user_id})
+            if doc:
+                return User(**doc)
+            return None
+        except Exception as e:
+            logger.error(f"Failed to get user {user_id}: {e}")
+            raise
+
+    async def get_user_by_email(self, email: str) -> Optional[User]:
+        if self.is_offline:
+            for data in self._mock_data["users"].values():
+                if data.get("email") == email:
+                    return User(**data)
+            return None
+
+        try:
+            collection = self.get_collection("users")
+            doc = await collection.find_one({"email": email})
+            if doc:
+                return User(**doc)
+            return None
+        except Exception as e:
+            logger.error(f"Failed to get user by email {email}: {e}")
             raise
 
 

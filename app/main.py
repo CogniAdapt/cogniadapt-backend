@@ -10,8 +10,7 @@ from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.core.config import get_settings
-from app.routers import courses_router, learning_router, voice_router
-from app.services.cosmos import close_cosmos_service, get_cosmos_service
+from app.routers import auth_router, courses_router, learning_router, voice_router
 from app.services.database import close_mongodb_service, get_mongodb_service
 
 # Configure logging
@@ -33,28 +32,19 @@ async def lifespan(app: FastAPI):
     settings = get_settings()
     logger.info(f"Environment: {'DEBUG' if settings.debug else 'PRODUCTION'}")
 
-    # Initialize MongoDB (Guerrilla Stack - prioritized)
     try:
+        # Initialize MongoDB connection
         await get_mongodb_service()
-        logger.info("MongoDB connection established (Guerrilla Stack)")
+        logger.info("Database connection established")
     except Exception as e:
         logger.warning(f"Could not connect to MongoDB: {e}")
-        logger.info("MongoDB unavailable - will try Cosmos DB or mock mode")
-
-    # Initialize Cosmos DB (Azure - fallback)
-    try:
-        await get_cosmos_service()
-        logger.info("Cosmos DB connection established")
-    except Exception as e:
-        logger.warning(f"Could not connect to Cosmos DB: {e}")
-        logger.info("Running in mock mode - database operations will be limited")
+        logger.info("Running in mock mode - database operations will fail")
 
     yield
 
     # Shutdown
     logger.info("Shutting down CogniAdapt Backend...")
     await close_mongodb_service()
-    await close_cosmos_service()
     logger.info("Cleanup complete")
 
 
@@ -103,6 +93,7 @@ def create_application() -> FastAPI:
     )
 
     # Include routers
+    app.include_router(auth_router)
     app.include_router(courses_router)
     app.include_router(learning_router)
     app.include_router(voice_router)

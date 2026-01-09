@@ -16,6 +16,7 @@ class NodeState(str, Enum):
     LOCKED = "locked"
     UNLOCKED = "unlocked"
     MASTERED = "mastered"
+    NEEDS_REPAIR = "needs_repair"
 
 
 class HistoryEntry(BaseModel):
@@ -61,6 +62,9 @@ class Progress(BaseModel):
     course_id: str = Field(..., description="Course identifier")
     node_states: dict[str, str] = Field(
         default_factory=dict, description="Map of node_id -> state"
+    )
+    remedial_content: dict[str, str] = Field(
+        default_factory=dict, description="Map of node_id -> remedial content"
     )
     current_node: Optional[str] = Field(None, description="Currently active node")
     history: list[HistoryEntry] = Field(

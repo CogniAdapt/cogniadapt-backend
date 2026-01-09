@@ -16,7 +16,6 @@ from app.models.course import (
     QuizResult,
 )
 from app.models.progress import HistoryEntry, NodeState, Progress, ProgressResponse
-from app.services.cosmos import CosmosService, get_cosmos_service
 from app.services.database import MongoDBService, get_mongodb_service
 from app.services.ai_generator import AIGeneratorService, get_ai_generator_service
 
@@ -51,69 +50,70 @@ async def get_node_content(
         description="Content format preference",
     ),
     user_id: Optional[str] = Query(default=None),
-    cosmos: CosmosService = Depends(get_cosmos_service),
-    mongodb: MongoDBService = Depends(get_mongodb_service),
+    db: MongoDBService = Depends(get_mongodb_service),
     ai_service: AIGeneratorService = Depends(get_ai_generator_service),
 ) -> NodeContentResponse:
     """
     Get or generate content for a node.
 
     Process:
-    1. Check if content exists in cache
-    2. If not, generate using AI with accessibility adaptations
-    3. Cache the result for future requests
+    1. Check for remedial content (if user needs repair)
+    2. Check if content exists in cache
+    3. If not, generate using AI with accessibility adaptations
+    4. Return content (with remedial info if applicable)
     """
     try:
+        # Check for remedial content
+        remedial_text = None
+        if user_id:
+            progress = await db.get_progress(user_id, course_id)
+            if progress and progress.node_states.get(node_id) == NodeState.NEEDS_REPAIR.value:
+                remedial_text = progress.remedial_content.get(node_id)
+
         # Create cache key
         cache_key = f"{course_id}:{node_id}:{accessibility_mode}"
+        
+        content = None
 
         # Check cache first
         if cache_key in _content_cache:
             logger.info(f"Cache hit for node content: {cache_key}")
-            cached = _content_cache[cache_key]
-            return NodeContentResponse(
-                node_id=node_id,
-                heading=cached["heading"],
-                analogy=cached.get("analogy"),
-                core_definition=cached["core_definition"],
-                summary=cached["summary"],
-                audio_url=cached.get("audio_url"),
+            content = _content_cache[cache_key]
+        
+        if not content:
+            # Find the course and node
+            course = await db.get_course(course_id)
+            if not course:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Course not found: {course_id}",
+                )
+
+            # Find the specific node
+            node = next(
+                (n for n in course.graph_data.nodes if n.id == node_id), None
+            )
+            if not node:
+                raise HTTPException(
+                    status_code=status.HTTP_404_NOT_FOUND,
+                    detail=f"Node not found: {node_id}",
+                )
+
+            # Get prerequisite nodes for context
+            prerequisites = _get_prerequisite_labels(
+                node_id, course.graph_data.nodes, course.graph_data.edges
             )
 
-        # Find the course and node
-        course = await _find_course_by_id(cosmos, course_id)
-        if not course:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Course not found: {course_id}",
+            # Generate content using AI
+            content = await ai_service.generate_node_content(
+                concept=node.label,
+                prerequisites=prerequisites,
+                accessibility_mode=accessibility_mode,
             )
 
-        # Find the specific node
-        node = next(
-            (n for n in course.graph_data.nodes if n.id == node_id), None
-        )
-        if not node:
-            raise HTTPException(
-                status_code=status.HTTP_404_NOT_FOUND,
-                detail=f"Node not found: {node_id}",
-            )
-
-        # Get prerequisite nodes for context
-        prerequisites = _get_prerequisite_labels(
-            node_id, course.graph_data.nodes, course.graph_data.edges
-        )
-
-        # Generate content using AI
-        content = await ai_service.generate_node_content(
-            concept=node.label,
-            prerequisites=prerequisites,
-            accessibility_mode=accessibility_mode,
-        )
-
-        # Cache the result
-        _content_cache[cache_key] = content
-
-        logger.info(f"Generated and cached content for node: {node_id}")
+            # Cache the result
+            _content_cache[cache_key] = content
+            logger.info(f"Generated and cached content for node: {node_id}")
 
         return NodeContentResponse(
             node_id=node_id,
@@ -122,6 +122,7 @@ async def get_node_content(
             core_definition=content["core_definition"],
             summary=content["summary"],
             audio_url=content.get("audio_url"),
+            remedial_content=remedial_text,
         )
 
     except HTTPException:
@@ -152,8 +153,7 @@ async def attempt_quiz(
     node_id: str,
     attempt: QuizAttempt,
     user_id: str = Query(..., description="User attempting the quiz"),
-    cosmos: CosmosService = Depends(get_cosmos_service),
-    mongodb: MongoDBService = Depends(get_mongodb_service),
+    db: MongoDBService = Depends(get_mongodb_service),
     ai_service: AIGeneratorService = Depends(get_ai_generator_service),
 ) -> QuizResult:
     """
@@ -166,7 +166,7 @@ async def attempt_quiz(
     """
     try:
         # Get the course
-        course = await _find_course_by_id(cosmos, course_id)
+        course = await db.get_course(course_id)
         if not course:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
@@ -184,7 +184,7 @@ async def attempt_quiz(
             )
 
         # Get user's progress
-        progress = await cosmos.get_progress(user_id, course_id)
+        progress = await db.get_progress(user_id, course_id)
         if not progress:
             raise HTTPException(
                 status_code=status.HTTP_400_BAD_REQUEST,
@@ -236,18 +236,8 @@ async def attempt_quiz(
             if unlocked_nodes:
                 progress.current_node = unlocked_nodes[0]
 
-            # Save progress to MongoDB first, fallback to Cosmos
-            if mongodb.client is not None:
-                progress_dict = progress.model_dump()
-                progress_dict["created_at"] = progress.created_at.isoformat()
-                progress_dict["updated_at"] = progress.updated_at.isoformat()
-                try:
-                    await mongodb.update_progress(progress.id, progress_dict)
-                except Exception as e:
-                    logger.warning(f"MongoDB update failed: {e}, using Cosmos")
-                    await cosmos.update_progress(progress)
-            else:
-                await cosmos.update_progress(progress)
+            # Save progress
+            await db.update_progress(progress)
 
             return QuizResult(
                 passed=True,
@@ -273,6 +263,10 @@ async def attempt_quiz(
                 grading_result.get("misconceptions", []),
             )
 
+            # Update state to NEEDS_REPAIR and save remedial content
+            progress.node_states[node_id] = NodeState.NEEDS_REPAIR.value
+            progress.remedial_content[node_id] = remedial_content
+
             # Add to history
             progress.history.append(
                 HistoryEntry(
@@ -284,18 +278,7 @@ async def attempt_quiz(
                 )
             )
 
-            # Save progress to MongoDB first, fallback to Cosmos
-            if mongodb.client is not None:
-                progress_dict = progress.model_dump()
-                progress_dict["created_at"] = progress.created_at.isoformat()
-                progress_dict["updated_at"] = progress.updated_at.isoformat()
-                try:
-                    await mongodb.update_progress(progress.id, progress_dict)
-                except Exception as e:
-                    logger.warning(f"MongoDB update failed: {e}, using Cosmos")
-                    await cosmos.update_progress(progress)
-            else:
-                await cosmos.update_progress(progress)
+            await db.update_progress(progress)
 
             return QuizResult(
                 passed=False,
@@ -325,28 +308,13 @@ async def attempt_quiz(
 async def get_progress(
     course_id: str,
     user_id: str = Query(..., description="User ID"),
-    cosmos: CosmosService = Depends(get_cosmos_service),
-    mongodb: MongoDBService = Depends(get_mongodb_service),
+    db: MongoDBService = Depends(get_mongodb_service),
 ) -> ProgressResponse:
     """
     Get a user's progress in a specific course.
-    Tries MongoDB first, falls back to Cosmos.
     """
     try:
-        progress = None
-        
-        # Try MongoDB first
-        if mongodb.client is not None:
-            try:
-                progress_dict = await mongodb.get_progress(user_id, course_id)
-                if progress_dict:
-                    progress = Progress(**progress_dict)
-            except Exception as e:
-                logger.warning(f"MongoDB progress lookup failed: {e}, trying Cosmos")
-        
-        # Fall back to Cosmos
-        if progress is None:
-            progress = await cosmos.get_progress(user_id, course_id)
+        progress = await db.get_progress(user_id, course_id)
 
         if not progress:
             raise HTTPException(
@@ -355,7 +323,7 @@ async def get_progress(
             )
 
         # Get the course to find next available nodes
-        course = await _find_course_by_id(cosmos, course_id, mongodb)
+        course = await db.get_course(course_id)
         next_available = []
 
         if course:
@@ -461,38 +429,3 @@ async def _generate_remedial_content(
             f"Let's revisit the foundations of {failed_node.label}. "
             f"Take your time with the core definition and analogy."
         )
-
-
-async def _find_course_by_id(cosmos: CosmosService, course_id: str, mongodb: MongoDBService = None):
-    """Find a course by ID using MongoDB first, fallback to Cosmos."""
-    from app.models.course import Course
-    
-    # Try MongoDB first
-    if mongodb and mongodb.client is not None:
-        try:
-            course_dict = await mongodb.get_course(course_id)
-            if course_dict:
-                return Course(**course_dict)
-        except Exception as e:
-            logger.warning(f"MongoDB course lookup failed: {e}")
-    
-    # Fall back to Cosmos
-    try:
-        if cosmos.courses_container is None:
-            return None
-            
-        query = "SELECT * FROM c WHERE c.id = @course_id"
-        parameters = [{"name": "@course_id", "value": course_id}]
-
-        items = cosmos.courses_container.query_items(
-            query=query,
-            parameters=parameters,
-            enable_cross_partition_query=True,
-        )
-
-        async for item in items:
-            return Course(**item)
-
-        return None
-    except Exception:
-        return None

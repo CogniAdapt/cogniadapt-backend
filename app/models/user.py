@@ -66,6 +66,7 @@ class User(BaseModel):
     partition_key: str = Field(..., description="Cosmos DB partition key")
     email: Optional[str] = Field(None, description="User email")
     display_name: Optional[str] = Field(None, description="Display name")
+    hashed_password: Optional[str] = Field(None, description="Hashed password")
     preferences: UserPreferences = Field(
         default_factory=UserPreferences, description="User preferences"
     )
@@ -79,6 +80,7 @@ class User(BaseModel):
 class UserCreate(BaseModel):
     """Request model for creating a new user."""
 
+    password: str = Field(..., description="Password")
     email: str = Field(..., description="User email")
     display_name: Optional[str] = Field(None, description="Display name")
     preferences: Optional[UserPreferences] = None

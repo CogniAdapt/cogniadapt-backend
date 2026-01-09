@@ -364,6 +364,35 @@ class CosmosService:
             logger.error(f"Failed to get user {user_id}: {e}")
             raise
 
+    async def get_user_by_email(self, email: str) -> Optional[User]:
+        """
+        Retrieve a user by email (cross-partition query).
+
+        Args:
+            email: The user's email
+
+        Returns:
+            The user if found
+        """
+        try:
+            query = "SELECT * FROM c WHERE c.email = @email"
+            parameters = [{"name": "@email", "value": email}]
+
+            items = self.users_container.query_items(
+                query=query,
+                parameters=parameters,
+                enable_cross_partition_query=True,
+            )
+
+            async for item in items:
+                return User(**item)
+
+            return None
+
+        except Exception as e:
+            logger.error(f"Failed to get user by email {email}: {e}")
+            raise
+
 
 # Dependency injection helper
 _cosmos_service: Optional[CosmosService] = None
