@@ -19,6 +19,7 @@ from app.models.course import (
 )
 from app.models.progress import Progress, NodeState
 from app.services.cosmos import CosmosService, get_cosmos_service
+from app.services.database import MongoDBService, get_mongodb_service
 from app.services.ai_generator import AIGeneratorService, get_ai_generator_service
 
 logger = logging.getLogger(__name__)
@@ -43,6 +44,7 @@ router = APIRouter(prefix="/api/v1/courses", tags=["courses"])
 async def generate_course(
     request: CourseCreate,
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
     ai_service: AIGeneratorService = Depends(get_ai_generator_service),
 ) -> CourseResponse:
     """
@@ -82,13 +84,21 @@ async def generate_course(
             updated_at=datetime.utcnow(),
         )
 
-        # Save to Cosmos DB
-        saved_course = await cosmos.create_course(course)
+        # Save to database (prioritize MongoDB if available)
+        if mongodb.client is not None:
+            course_dict = course.model_dump()
+            course_dict["created_at"] = course.created_at.isoformat()
+            course_dict["updated_at"] = course.updated_at.isoformat()
+            saved_course_dict = await mongodb.create_course(course_dict)
+            saved_course = Course(**saved_course_dict)
+        else:
+            # Fall back to Cosmos DB
+            saved_course = await cosmos.create_course(course)
 
         # Initialize progress if user_id is provided
         if request.user_id:
             await _initialize_progress(
-                cosmos, request.user_id, course_id, graph_data
+                cosmos, mongodb, request.user_id, course_id, graph_data
             )
 
         logger.info(f"Course created successfully: {course_id}")
@@ -120,26 +130,39 @@ async def get_course(
     course_id: str,
     partition_key: Optional[str] = None,
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
 ) -> CourseResponse:
     """
     Retrieve a course by its ID.
-
-    If partition_key is not provided, attempts to find the course
-    by querying across partitions (slower but more flexible).
+    
+    Prioritizes MongoDB, falls back to Cosmos DB if not found.
     """
     try:
-        # If no partition key, try common patterns
-        if partition_key is None:
-            # Try to find by querying (cross-partition)
-            course = await _find_course_by_id(cosmos, course_id)
-        else:
-            course = await cosmos.get_course(course_id, partition_key)
+        course = None
+        
+        # Try MongoDB first (Guerrilla Stack)
+        if mongodb.client is not None:
+            try:
+                course = await mongodb.get_course(course_id)
+            except Exception as e:
+                logger.warning(f"MongoDB lookup failed: {e}, trying Cosmos")
+        
+        # Fall back to Cosmos DB
+        if course is None:
+            if partition_key is None:
+                course = await _find_course_by_id(cosmos, course_id)
+            else:
+                course = await cosmos.get_course(course_id, partition_key)
 
         if course is None:
             raise HTTPException(
                 status_code=status.HTTP_404_NOT_FOUND,
                 detail=f"Course not found: {course_id}",
             )
+
+        # Convert course_dict to Course model if needed
+        if isinstance(course, dict):
+            course = Course(**course)
 
         return CourseResponse(
             id=course.id,
@@ -168,20 +191,38 @@ async def get_course(
 async def list_courses(
     user_id: str,
     cosmos: CosmosService = Depends(get_cosmos_service),
+    mongodb: MongoDBService = Depends(get_mongodb_service),
 ) -> list[CourseResponse]:
     """
     List all courses for a given user.
+    Prioritizes MongoDB, falls back to Cosmos DB.
     """
     try:
-        courses = await cosmos.list_courses_by_user(user_id)
+        courses = []
+        
+        # Try MongoDB first (Guerrilla Stack)
+        if mongodb.client is not None:
+            try:
+                courses = await mongodb.list_courses_by_user(user_id)
+            except Exception as e:
+                logger.warning(f"MongoDB list failed: {e}, trying Cosmos")
+                courses = []
+        
+        # Fall back to Cosmos DB if MongoDB failed or no client
+        if not courses and cosmos.courses_container:
+            try:
+                cosmos_courses = await cosmos.list_courses_by_user(user_id)
+                courses = [c.model_dump() if hasattr(c, 'model_dump') else c for c in cosmos_courses]
+            except Exception as e:
+                logger.warning(f"Cosmos list also failed: {e}")
 
         return [
             CourseResponse(
-                id=c.id,
-                topic=c.topic,
-                learning_path_mode=c.learning_path_mode,
-                graph_data=c.graph_data,
-                created_at=c.created_at,
+                id=c.get("id") if isinstance(c, dict) else c.id,
+                topic=c.get("topic") if isinstance(c, dict) else c.topic,
+                learning_path_mode=c.get("learning_path_mode") if isinstance(c, dict) else c.learning_path_mode,
+                graph_data=c.get("graph_data") if isinstance(c, dict) else c.graph_data,
+                created_at=c.get("created_at") if isinstance(c, dict) else c.created_at,
             )
             for c in courses
         ]
@@ -231,6 +272,7 @@ async def delete_course(
 
 async def _initialize_progress(
     cosmos: CosmosService,
+    mongodb: MongoDBService,
     user_id: str,
     course_id: str,
     graph_data: GraphData,
@@ -268,17 +310,24 @@ async def _initialize_progress(
         completion_percentage=0.0,
     )
 
-    return await cosmos.create_progress(progress)
+    # Save to MongoDB if available, otherwise Cosmos
+    if mongodb.client is not None:
+        progress_dict = progress.model_dump()
+        progress_dict["created_at"] = progress.created_at.isoformat()
+        progress_dict["updated_at"] = progress.updated_at.isoformat()
+        await mongodb.create_progress(progress_dict)
+    else:
+        await cosmos.create_progress(progress)
+
+    return progress
 
 
-async def _find_course_by_id(
-    cosmos: CosmosService, course_id: str
-) -> Optional[Course]:
-    """
-    Find a course by ID using cross-partition query.
-    This is slower but works when partition key is unknown.
-    """
+async def _find_course_by_id(cosmos: CosmosService, course_id: str) -> Optional[Course]:
+    """Find a course by ID using cross-partition query."""
     try:
+        if cosmos.courses_container is None:
+            return None
+            
         query = "SELECT * FROM c WHERE c.id = @course_id"
         parameters = [{"name": "@course_id", "value": course_id}]
 
