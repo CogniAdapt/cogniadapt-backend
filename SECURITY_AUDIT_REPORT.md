@@ -47,13 +47,13 @@ credentials.json        # Google credentials
 ### 3. **Cleaned `.env.example`**
 Changed from:
 ```bash
-GROQ_API_KEY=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  # REAL KEY!
-MONGO_URI=mongodb+srv://mrByron:MADaaHHaqPX2SrLx@cognicluster.emqowkg.mongodb.net/  # REAL URI!
+GROQ_API_KEY=gsk_[redacted]  # REAL KEY!
+MONGO_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/  # REAL URI!
 ```
 
 To:
 ```bash
-GROQ_API_KEY=gsk_xxxxxxxxxxxxxxxxxxxxx          # Placeholder
+GROQ_API_KEY=gsk_[redacted]          # Placeholder
 MONGO_URI=mongodb+srv://username:password@...   # Template
 ```
 - **Status**: ✅ Staged for commit
@@ -74,7 +74,7 @@ git rm -r --cached app/__pycache__/
 
 1. Go to [console.groq.com](https://console.groq.com)
 2. Click **API Keys** in left sidebar
-3. Find the old key: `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`
+3. Find the old key: `gsk_[redacted]`
 4. Click **Delete** (trash icon)
 5. Click **Create API Key**
 6. Copy the new key
@@ -96,7 +96,7 @@ git rm -r --cached app/__pycache__/
 8. Copy new connection string (it will have new password)
 9. Open `.env` and replace:
    ```bash
-   MONGO_URI=mongodb+srv://mrByron:NEW_PASSWORD@cognicluster.emqowkg.mongodb.net/
+   MONGO_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/
    ```
 
 ### Step 3: Commit Security Fixes
