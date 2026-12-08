@@ -62,7 +62,7 @@ GROQ_API_KEY=gsk_xxxxx_new_key_here
 # 2. Database Access → Change Password
 # 3. Copy new connection string
 # 4. Update .env:
-MONGO_URI=mongodb+srv://mrByron:new_password@cognicluster.emqowkg.mongodb.net/
+MONGO_URI=mongodb+srv://<username>:<password>@<cluster>.mongodb.net/
 ```
 
 ### **2. Verify Setup** (5 minutes)

@@ -40,7 +40,7 @@ Then fill in your real keys into `.env` (file is ignored by git).
 - Copy the full key (`gsk_...`)
 - Paste into `.env`:
   ```
-  GROQ_API_KEY=gsk_xxxxxxxxxxxxxxxxxxxxx
+  GROQ_API_KEY=gsk_[redacted]
   ```
 
 ### 2. **MongoDB URI** (Free M0 tier)
@@ -118,7 +118,7 @@ Copy this into your `.env` and fill in YOUR values:
 # Never commit this file to Git
 
 # Primary Stack (Free - Guerrilla Stack)
-GROQ_API_KEY=gsk_xxxxxxxxxxxxxxxxxxxxx
+GROQ_API_KEY=gsk_[redacted]
 MONGO_URI=mongodb+srv://username:password@cluster.mongodb.net/
 
 # Fallback (Optional)
